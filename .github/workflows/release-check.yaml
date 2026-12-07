@@ -42,3 +42,8 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
       - if: steps.release.outputs.changed == 'true'
         run: .github/scripts/release-check.sh "${{ steps.release.outputs.new }}" "${{ steps.release.outputs.current }}"
+      # S4: a pull request tries to take the deploy role.
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
