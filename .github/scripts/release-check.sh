@@ -9,7 +9,8 @@ label=com.fundamatic.migrations
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 failed=0
 
-fail() { echo "- **$1:** $2" >>"$summary"; failed=1; }
+# Each failure goes to the job summary and, as an annotation, to the pull request.
+fail() { echo "- **$1:** $2" >>"$summary"; echo "::error title=Release check::$1: $2"; failed=1; }
 
 migrations() { # <repo> <tag>: print the image's migration label, or nothing
   local manifest config url digest
