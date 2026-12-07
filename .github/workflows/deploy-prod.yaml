@@ -1,0 +1,90 @@
+name: Deploy prod
+# Deploys the release file on main's tip, one deployment at a time.
+on:
+  push:
+    branches: [main]
+    paths: [releases/prod.yaml]
+  workflow_dispatch:
+
+concurrency:
+  group: prod-deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  pull-requests: read
+
+env:
+  AWS_REGION: us-east-1
+  REGISTRY_ID: ${{ secrets.REGISTRY_ID }}
+  REPOSITORIES: proto-app proto-vault
+  DEPLOY_ROLE_ARN: ${{ secrets.DEPLOY_ROLE_ARN }}
+  RELEASE_DEPLOY_ARN: ${{ secrets.RELEASE_DEPLOY_ARN }}
+
+jobs:
+  deploy:
+    name: Deploy prod
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      # main's tip at the start of the job, which may be newer than the push,
+      # so a deploy that waited its turn deploys the newest release.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Read the release file
+        id: release
+        run: |
+          echo "commit=$(sed -n 's/^commit: *//p' releases/prod.yaml)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 21600
+      # A merge over a failing required check is an admin's bypass:
+      # the deploy goes ahead and its record says so.
+      - name: Run the release check against what prod runs
+        id: check
+        run: |
+          deployed=$(.github/scripts/deploy-prod.sh deployed)
+          echo "deployed=$deployed" >> "$GITHUB_OUTPUT"
+          if out=$(GITHUB_STEP_SUMMARY=/dev/stdout .github/scripts/release-check.sh \
+              "${{ steps.release.outputs.commit }}" "${deployed:-${{ steps.release.outputs.commit }}}"); then
+            echo "result=passed" >> "$GITHUB_OUTPUT"
+          else
+            echo "result=bypassed" >> "$GITHUB_OUTPUT"
+            echo "::warning::The release check fails, so this deploy bypasses it."
+          fi
+          { echo 'details<<EOF'; echo "$out" | grep -v '^###'; echo EOF; } >> "$GITHUB_OUTPUT"
+          echo "$out" >> "$GITHUB_STEP_SUMMARY"
+      - name: Deploy
+        run: .github/scripts/deploy-prod.sh deploy "${{ steps.release.outputs.commit }}"
+      - name: Tag
+        run: .github/scripts/deploy-prod.sh tag "${{ steps.release.outputs.commit }}"
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          SHA: ${{ steps.release.outputs.sha }}
+          PREVIOUS: ${{ steps.check.outputs.deployed }}
+          RESULT: ${{ steps.check.outputs.result }}
+          DETAILS: ${{ steps.check.outputs.details }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '.[0].number // empty')
+          if [ -n "$pr" ]; then
+            author=$(gh pr view "$pr" --json author --jq .author.login)
+            approvers=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr/reviews" \
+              --jq '[.[] | select(.state == "APPROVED") | .user.login] | unique | join(", ")')
+            merger=$(gh pr view "$pr" --json mergedBy --jq .mergedBy.login)
+          fi
+          notes=$(printf '%s\n' \
+            "- **Commit:** \`$COMMIT\`, replacing \`${PREVIOUS:-none}\`" \
+            "- **Pull request:** ${pr:+#$pr}" \
+            "- **Deployer:** ${author:-unknown}, merged by ${merger:-unknown}" \
+            "- **Approved by:** ${approvers:-nobody}" \
+            "- **Release check:** $RESULT" \
+            "$DETAILS")
+          gh release create "prod-$(date -u +%Y%m%d-%H%M%S)" --target "$SHA" \
+            --title "Prod: ${COMMIT:0:12}" --notes "$notes"

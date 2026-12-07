@@ -1,0 +1,44 @@
+name: Release check
+# Runs on every pull request, so it can be a required check,
+# and passes at once when the release file did not change.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: us-east-1
+  REGISTRY_ID: ${{ secrets.REGISTRY_ID }}
+  REPOSITORIES: proto-app proto-vault
+  CHECK_ROLE_ARN: ${{ secrets.CHECK_ROLE_ARN }}
+
+jobs:
+  release-check:
+    name: Release check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read the release file before and after
+        id: release
+        run: |
+          read_commit() { git show "$1:releases/prod.yaml" | sed -n 's/^commit: *//p'; }
+          echo "new=$(read_commit HEAD)" >> "$GITHUB_OUTPUT"
+          echo "current=$(read_commit "origin/$GITHUB_BASE_REF")" >> "$GITHUB_OUTPUT"
+          if git diff --quiet "origin/$GITHUB_BASE_REF...HEAD" -- releases/prod.yaml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "The release file did not change." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.release.outputs.changed == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.CHECK_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - if: steps.release.outputs.changed == 'true'
+        run: .github/scripts/release-check.sh "${{ steps.release.outputs.new }}" "${{ steps.release.outputs.current }}"
