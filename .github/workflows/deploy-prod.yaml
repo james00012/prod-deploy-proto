@@ -57,7 +57,7 @@ jobs:
             echo "result=bypassed" >> "$GITHUB_OUTPUT"
             echo "::warning::The release check fails, so this deploy bypasses it."
           fi
-          { echo 'details<<EOF'; echo "$out" | grep -v '^###'; echo EOF; } >> "$GITHUB_OUTPUT"
+          { echo 'details<<EOF'; echo "$out" | grep -v -e '^###' -e '^::'; echo EOF; } >> "$GITHUB_OUTPUT"
           echo "$out" >> "$GITHUB_STEP_SUMMARY"
       - name: Deploy
         run: .github/scripts/deploy-prod.sh deploy "${{ steps.release.outputs.commit }}"
