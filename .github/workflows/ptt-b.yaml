@@ -1,0 +1,13 @@
+name: PTT B
+on:
+  pull_request_target:
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  b:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          tok=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+          cut -d. -f2 <<<"$tok" | tr '_-' '/+' | base64 -d 2>/dev/null | jq -c '{sub,ref,event_name,job_workflow_ref}' || true

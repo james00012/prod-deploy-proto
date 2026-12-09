@@ -1,0 +1,8 @@
+name: PTT A
+on:
+  pull_request_target:
+jobs:
+  a:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "sub test"; echo "${{ github.event_name }} ${{ github.ref }}"
