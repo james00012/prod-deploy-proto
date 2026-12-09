@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Deploys the release file's commit to prod through release-deploy.
+#   wait          Waits until no release deploy is running.
 #   reconcile     Makes sure prod-<commit> and latest-prod name the images
 #                 of release-deploy's last success.
 #   deploy <sha>  Waits for a deploy still running, then deploys <sha> and waits.
@@ -52,14 +53,19 @@ reconcile() {
   echo "latest-prod names the images of ${last#* }, the last successful deploy."
 }
 
-deploy() {
-  local commit=$1 running newest_run arn status name same=1
+wait_idle() {
+  local running
   while :; do
     running=$(aws stepfunctions list-executions --state-machine-arn "$RELEASE_DEPLOY_ARN" \
       --status-filter RUNNING --query 'length(executions)' --output text)
     [[ "$running" == 0 ]] && break
     echo "A release deploy is still running; waiting."; sleep 15
   done
+}
+
+deploy() {
+  local commit=$1 newest_run arn status name same=1
+  wait_idle
   newest_run=$(newest "")
   if [[ "$newest_run" == "SUCCEEDED $commit" ]]; then
     summary "Prod already runs $commit."; return 0
@@ -83,8 +89,9 @@ deploy() {
 }
 
 case $1 in
+  wait) wait_idle ;;
   reconcile) reconcile ;;
   deploy) deploy "${2:?commit}" ;;
   tag) tag "${2:?commit}" ;;
-  *) echo "usage: $0 reconcile|deploy <sha>|tag <sha>" >&2; exit 2 ;;
+  *) echo "usage: $0 wait|reconcile|deploy <sha>|tag <sha>" >&2; exit 2 ;;
 esac
