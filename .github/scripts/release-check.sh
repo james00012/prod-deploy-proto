@@ -1,55 +1,77 @@
 #!/usr/bin/env bash
-# release-check.sh <commit>
-# Passes when dev ran both images of <commit>
-# and each image installs every migration the image tagged latest-prod does.
-# REGISTRY_ID and REPOSITORIES ("app vault") come from the environment.
+# Checks a fundamatic commit before prod deploys it.
+# Passes when, for each repository in REPOSITORIES,
+#   - an image tagged dev-<commit> exists, so dev ran it, and
+#   - that image's migration label lists every migration
+#     of the image tagged latest-prod, the release prod last deployed,
+#     so deploying it drops no migration prod's database ran.
+# The Deploy App and Deploy Vault workflows in fundamatic
+# write the label com.fundamatic.migrations when they build an image.
+#
+# Usage: release-check.sh <full commit SHA>
+# Reads REGISTRY_ID and REPOSITORIES, and GITHUB_STEP_SUMMARY when set.
+# Each failure goes to the summary and, as an annotation, to the pull request.
 set -euo pipefail
-new=$1
+
+if [[ $# -ne 1 ]]; then
+  echo "usage: $0 <full commit SHA>" >&2
+  exit 2
+fi
+commit=$1
 label=com.fundamatic.migrations
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 failed=0
 
-# Each failure goes to the job summary and, as an annotation, to the pull request.
-fail() { echo "- **$1:** $2" >>"$summary"; echo "::error title=Release check::$1: $2"; failed=1; }
+fail() {
+  echo "- **$1:** $2" >> "$summary"
+  echo "::error title=Release check::$1: $2"
+  failed=1
+}
 
-migrations() { # <repo> <tag>: print the image's migration label, or nothing
-  local manifest config url digest
+# Prints the image's migration label, or nothing.
+migrations() { # <repository> <tag>
+  local manifest digest config url
   manifest=$(aws ecr batch-get-image --registry-id "$REGISTRY_ID" --repository-name "$1" \
     --image-ids imageTag="$2" --query 'images[0].imageManifest' --output text) || return 0
-  [ "$manifest" = None ] && return 0
-  # A push from a containerd image store wraps the image in an index
-  # beside an attestation, so follow the index to the image's own manifest.
-  if [ "$(jq -r .mediaType <<<"$manifest")" = application/vnd.oci.image.index.v1+json ]; then
-    digest=$(jq -r '[.manifests[] | select(.platform.os != "unknown")][0].digest' <<<"$manifest")
+  [[ "$manifest" == None ]] && return 0
+  # An image pushed from a containerd image store is an index
+  # beside an attestation, so follow it to the image's own manifest.
+  if [[ "$(jq -r .mediaType <<< "$manifest")" == application/vnd.oci.image.index.v1+json ]]; then
+    digest=$(jq -r '[.manifests[] | select(.platform.os != "unknown")][0].digest' <<< "$manifest")
     manifest=$(aws ecr batch-get-image --registry-id "$REGISTRY_ID" --repository-name "$1" \
       --image-ids imageDigest="$digest" --query 'images[0].imageManifest' --output text)
   fi
-  config=$(jq -r .config.digest <<<"$manifest")
+  config=$(jq -r .config.digest <<< "$manifest")
   url=$(aws ecr get-download-url-for-layer --registry-id "$REGISTRY_ID" --repository-name "$1" \
     --layer-digest "$config" --query downloadUrl --output text)
-  curl -fsS "$url" | jq -r --arg l "$label" '.config.Labels[$l] // empty'
+  curl -fsS "$url" | jq -r --arg label "$label" '.config.Labels[$label] // empty'
 }
 
-[[ $new =~ ^[0-9a-f]{40}$ || $new =~ ^c[0-9]+$ ]] || { fail release "\`$new\` is not a full commit SHA"; exit 1; }
-echo "### Release check: \`$new\`" >>"$summary"
+if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+  fail release "\`$commit\` is not a full commit SHA"
+  exit 1
+fi
+echo "### Release check: \`$commit\`" >> "$summary"
 
-for repo in $REPOSITORIES; do
-  if ! aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "$repo" \
-      --image-ids imageTag="dev-$new" >/dev/null 2>&1; then
-    fail "$repo" "no \`dev-$new\` image: dev never ran this commit, or its image expired"
+for repository in $REPOSITORIES; do
+  if ! aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "$repository" \
+      --image-ids imageTag="dev-$commit" > /dev/null 2>&1; then
+    fail "$repository" "no \`dev-$commit\` image: dev never ran this commit, or its image expired"
     continue
   fi
-  new_list=$(migrations "$repo" "dev-$new")
-  prod_list=$(migrations "$repo" latest-prod)
-  if [ -z "$new_list" ] || [ -z "$prod_list" ]; then
-    fail "$repo" "an image records no migrations, so a rollback cannot be ruled out"
+  new=$(migrations "$repository" "dev-$commit")
+  prod=$(migrations "$repository" latest-prod)
+  if [[ -z "$new" || -z "$prod" ]]; then
+    fail "$repository" "an image records no migrations, so a rollback across one cannot be ruled out"
     continue
   fi
-  missing=$(comm -13 <(sort <<<"$new_list") <(sort <<<"$prod_list"))
-  if [ -n "$missing" ]; then
-    fail "$repo" "prod's release has migrations this commit lacks: $(paste -sd, - <<<"$missing")"
+  missing=$(comm -13 <(LC_ALL=C sort <<< "$new") <(LC_ALL=C sort <<< "$prod"))
+  if [[ -n "$missing" ]]; then
+    fail "$repository" "prod's release has migrations this commit lacks: $(paste -sd, - <<< "$missing")"
   fi
 done
 
-[ "$failed" = 0 ] && echo "- **Passed:** dev ran both images, and no migration is lost." >>"$summary"
+if [[ "$failed" == 0 ]]; then
+  echo "- **Passed:** dev ran both images, and neither lacks a migration prod's release has." >> "$summary"
+fi
 exit "$failed"
