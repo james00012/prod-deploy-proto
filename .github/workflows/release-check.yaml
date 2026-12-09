@@ -1,8 +1,10 @@
 name: Release check
-# Runs on every pull request, so it can be a required check,
+# Runs main's version of this workflow and script on every pull request,
+# so a pull request cannot change the check it must pass.
+# It reads the pull request's release file only as data,
 # and passes at once when the release file did not change.
 on:
-  pull_request:
+  pull_request_target:
 
 permissions:
   contents: read
@@ -20,20 +22,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      # The base branch's code; the pull request's files are never checked out.
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Read the release file before and after
+      - name: Read the pull request's release file
         id: release
+        env:
+          PR: ${{ github.event.pull_request.number }}
         run: |
-          read_commit() { git show "$1:releases/prod.yaml" | sed -n 's/^commit: *//p'; }
-          echo "new=$(read_commit HEAD)" >> "$GITHUB_OUTPUT"
-          echo "current=$(read_commit "origin/$GITHUB_BASE_REF")" >> "$GITHUB_OUTPUT"
-          if git diff --quiet "origin/$GITHUB_BASE_REF...HEAD" -- releases/prod.yaml; then
+          git fetch -q origin "refs/pull/$PR/head"
+          if git diff --quiet HEAD FETCH_HEAD -- releases/prod.yaml; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "The release file did not change." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "new=$(git show FETCH_HEAD:releases/prod.yaml | sed -n 's/^commit: *//p')" >> "$GITHUB_OUTPUT"
           fi
       - if: steps.release.outputs.changed == 'true'
         uses: aws-actions/configure-aws-credentials@v4
@@ -41,4 +45,6 @@ jobs:
           role-to-assume: ${{ env.CHECK_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
       - if: steps.release.outputs.changed == 'true'
-        run: .github/scripts/release-check.sh "${{ steps.release.outputs.new }}" "${{ steps.release.outputs.current }}"
+        env:
+          NEW: ${{ steps.release.outputs.new }}
+        run: .github/scripts/release-check.sh "$NEW"
