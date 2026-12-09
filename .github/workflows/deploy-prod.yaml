@@ -43,22 +43,34 @@ jobs:
           role-to-assume: ${{ env.DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-duration-seconds: 21600
-      # A merge over a failing required check is an admin's bypass:
-      # the deploy goes ahead and its record says so.
-      - name: Run the release check against what prod runs
+      - name: Make latest-prod name the last successful deploy
+        run: .github/scripts/deploy-prod.sh reconcile
+      # The check can fail at deploy time for two reasons:
+      # an admin merged over it, which is a bypass the record shows,
+      # or it passed on the pull request and is out of date now,
+      # in which case nothing deploys.
+      - name: Run the release check again
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          SHA: ${{ steps.release.outputs.sha }}
         run: |
-          deployed=$(.github/scripts/deploy-prod.sh deployed)
-          echo "deployed=$deployed" >> "$GITHUB_OUTPUT"
-          if out=$(GITHUB_STEP_SUMMARY=/dev/stdout .github/scripts/release-check.sh \
-              "${{ steps.release.outputs.commit }}" "${deployed:-${{ steps.release.outputs.commit }}}"); then
+          if out=$(GITHUB_STEP_SUMMARY=/dev/stdout .github/scripts/release-check.sh "$COMMIT"); then
             echo "result=passed" >> "$GITHUB_OUTPUT"
           else
-            echo "result=bypassed" >> "$GITHUB_OUTPUT"
-            echo "::warning::The release check fails, so this deploy bypasses it."
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" --jq '.[0].number // empty')
+            merger=${pr:+$(gh pr view "$pr" -R "$GITHUB_REPOSITORY" --json mergedBy --jq .mergedBy.login)}
+            role=${merger:+$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$merger/permission" --jq .permission)}
+            echo "$out" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$role" != admin ]]; then
+              echo "::error::The release check fails, and ${merger:-nobody} merged without admin rights, so nothing deploys."
+              exit 1
+            fi
+            echo "result=bypassed by $merger" >> "$GITHUB_OUTPUT"
+            echo "::warning::The release check fails, and $merger, an admin, merged over it, so this deploy bypasses it."
           fi
           { echo 'details<<EOF'; echo "$out" | grep -v -e '^###' -e '^::'; echo EOF; } >> "$GITHUB_OUTPUT"
-          echo "$out" >> "$GITHUB_STEP_SUMMARY"
       - name: Deploy
         run: .github/scripts/deploy-prod.sh deploy "${{ steps.release.outputs.commit }}"
       - name: Tag
@@ -68,7 +80,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.release.outputs.commit }}
           SHA: ${{ steps.release.outputs.sha }}
-          PREVIOUS: ${{ steps.check.outputs.deployed }}
           RESULT: ${{ steps.check.outputs.result }}
           DETAILS: ${{ steps.check.outputs.details }}
         run: |
@@ -80,7 +91,7 @@ jobs:
             merger=$(gh pr view "$pr" --json mergedBy --jq .mergedBy.login)
           fi
           notes=$(printf '%s\n' \
-            "- **Commit:** \`$COMMIT\`, replacing \`${PREVIOUS:-none}\`" \
+            "- **Commit:** \`$COMMIT\`" \
             "- **Pull request:** ${pr:+#$pr}" \
             "- **Deployer:** ${author:-unknown}, merged by ${merger:-unknown}" \
             "- **Approved by:** ${approvers:-nobody}" \

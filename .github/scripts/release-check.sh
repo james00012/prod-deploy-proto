@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# release-check.sh <new-commit> <current-commit>
-# Passes when dev ran both images of <new-commit>
-# and each new image installs every migration the current release's image does.
+# release-check.sh <commit>
+# Passes when dev ran both images of <commit>
+# and each image installs every migration the image tagged latest-prod does.
 # REGISTRY_ID and REPOSITORIES ("app vault") come from the environment.
 set -euo pipefail
-new=$1 current=$2
+new=$1
 label=com.fundamatic.migrations
 summary=${GITHUB_STEP_SUMMARY:-/dev/stdout}
 failed=0
@@ -36,19 +36,18 @@ echo "### Release check: \`$new\`" >>"$summary"
 for repo in $REPOSITORIES; do
   if ! aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "$repo" \
       --image-ids imageTag="dev-$new" >/dev/null 2>&1; then
-    fail "$repo" "dev never ran this commit: no \`dev-$new\` image"
+    fail "$repo" "no \`dev-$new\` image: dev never ran this commit, or its image expired"
     continue
   fi
-  [ "$new" = "$current" ] && continue
   new_list=$(migrations "$repo" "dev-$new")
-  current_list=$(migrations "$repo" "sha-$current")
-  if [ -z "$new_list" ] || [ -z "$current_list" ]; then
+  prod_list=$(migrations "$repo" latest-prod)
+  if [ -z "$new_list" ] || [ -z "$prod_list" ]; then
     fail "$repo" "an image records no migrations, so a rollback cannot be ruled out"
     continue
   fi
-  missing=$(comm -13 <(sort <<<"$new_list") <(sort <<<"$current_list"))
+  missing=$(comm -13 <(sort <<<"$new_list") <(sort <<<"$prod_list"))
   if [ -n "$missing" ]; then
-    fail "$repo" "prod's database has migrations this release lacks: $(paste -sd, - <<<"$missing")"
+    fail "$repo" "prod's release has migrations this commit lacks: $(paste -sd, - <<<"$missing")"
   fi
 done
 
