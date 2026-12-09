@@ -17,7 +17,7 @@ env:
     AWS_REGION: us-east-1
     # The shared account's ECR holds both environments' images.
     REGISTRY_ID: "087285199408"
-    REPOSITORIES: proto-app proto-vault
+    REPOSITORIES: proto-app proto-noaccess
     CHECK_ROLE_ARN: arn:aws:iam::087285199408:role/proto-gha-release-check
 
 jobs:
