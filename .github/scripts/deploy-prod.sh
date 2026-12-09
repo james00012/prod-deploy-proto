@@ -10,13 +10,16 @@
 #   tag <sha>     Tags both images prod-<sha> and moves latest-prod to them.
 # Reads RELEASE_DEPLOY_ARN, REPOSITORIES, DEPLOY_PROFILE (Step Functions),
 # ECR_PROFILE (the shared ECR), GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT,
-# and GITHUB_STEP_SUMMARY when set.
-set -eo pipefail
+# and GITHUB_STEP_SUMMARY and GITHUB_OUTPUT when set.
+# deploy writes deployed=true or deployed=false to GITHUB_OUTPUT.
+set -euo pipefail
 shopt -s inherit_errexit
+: "${REPOSITORIES:?}"
 
 summary() { printf '%s\n' "$@" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
 sfn() { aws --profile "$DEPLOY_PROFILE" stepfunctions "$@"; }
 ecr() { aws --profile "$ECR_PROFILE" ecr "$@"; }
+output() { echo "$1" >> "${GITHUB_OUTPUT:-/dev/null}"; }
 
 # Prints "<status> <commit>" of the newest execution with that status,
 # or of any status when given none, or nothing.
@@ -40,8 +43,11 @@ add_tag() { # <repository> <from tag> <to tag>
   manifest=$(ecr batch-get-image --repository-name "$1" --image-ids imageTag="$2" \
     --query 'images[0].imageManifest' --output text)
   # ECR refuses a put whose tag already names this manifest, which is fine.
-  ecr put-image --repository-name "$1" --image-tag "$3" --image-manifest "$manifest" > /dev/null 2>&1 ||
-    [[ "$(digest "$1" "$3")" == "$(digest "$1" "$2")" ]]
+  local want
+  ecr put-image --repository-name "$1" --image-tag "$3" --image-manifest "$manifest" > /dev/null 2>&1 || {
+    want=$(digest "$1" "$2")
+    [[ -n "$want" && "$want" != None && "$(digest "$1" "$3")" == "$want" ]]
+  }
 }
 
 wait_idle() {
@@ -81,6 +87,7 @@ deploy() { # <commit>
   newest_run=$(newest)
   if [[ "$newest_run" == "SUCCEEDED $commit" ]]; then
     summary "Prod already runs $commit."
+    output deployed=false
     return 0
   fi
   if [[ -z "$newest_run" ]]; then
@@ -91,6 +98,7 @@ deploy() { # <commit>
     done
     if [[ "$same" == 1 ]]; then
       summary "Prod already runs $commit: latest-prod names both of its images."
+      output deployed=false
       return 0
     fi
   fi
@@ -106,6 +114,7 @@ deploy() { # <commit>
   done
   summary "Release deploy of $commit: $status (execution $name)."
   [[ "$status" == SUCCEEDED ]]
+  output deployed=true
 }
 
 case ${1:-} in

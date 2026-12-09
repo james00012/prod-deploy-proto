@@ -5,8 +5,9 @@
 #   - that image's migration label lists every migration
 #     of the image tagged latest-prod, the release prod last deployed,
 #     so deploying it drops no migration prod's database ran.
-# The Deploy App and Deploy Vault workflows in fundamatic
-# write the label com.fundamatic.migrations when they build an image.
+# fundamatic's Deploy App and Deploy Vault workflows write the label
+# com.fundamatic.migrations when they build an image,
+# and their Deploy Dev job tags dev-<commit> once dev runs both images.
 #
 # Usage: release-check.sh <full commit SHA>
 # Reads REGISTRY_ID and REPOSITORIES, and GITHUB_STEP_SUMMARY when set.
@@ -28,11 +29,12 @@ fail() {
   failed=1
 }
 
-# Prints the image's migration label, or nothing.
+# Prints the image's migration label, or nothing when it has none.
+# Fails when ECR cannot be read.
 migrations() { # <repository> <tag>
   local manifest digest config url
   manifest=$(aws ecr batch-get-image --registry-id "$REGISTRY_ID" --repository-name "$1" \
-    --image-ids imageTag="$2" --query 'images[0].imageManifest' --output text) || return 0
+    --image-ids imageTag="$2" --query 'images[0].imageManifest' --output text) || return 1
   [[ "$manifest" == None ]] && return 0
   # An image pushed from a containerd image store is an index
   # beside an attestation, so follow it to the image's own manifest.
@@ -54,13 +56,19 @@ fi
 echo "### Release check: \`$commit\`" >> "$summary"
 
 for repository in $REPOSITORIES; do
-  if ! aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "$repository" \
-      --image-ids imageTag="dev-$commit" > /dev/null 2>&1; then
-    fail "$repository" "no \`dev-$commit\` image: dev never ran this commit, or its image expired"
+  if ! err=$(aws ecr describe-images --registry-id "$REGISTRY_ID" --repository-name "$repository" \
+      --image-ids imageTag="dev-$commit" 2>&1 > /dev/null); then
+    if [[ "$err" == *ImageNotFoundException* ]]; then
+      fail "$repository" "no \`dev-$commit\` image: dev never ran this commit, or its image expired"
+    else
+      fail "$repository" "could not read ECR: $err"
+    fi
     continue
   fi
-  new=$(migrations "$repository" "dev-$commit")
-  prod=$(migrations "$repository" latest-prod)
+  if ! new=$(migrations "$repository" "dev-$commit") || ! prod=$(migrations "$repository" latest-prod); then
+    fail "$repository" "could not read an image's migration label from ECR"
+    continue
+  fi
   if [[ -z "$new" || -z "$prod" ]]; then
     fail "$repository" "an image records no migrations, so a rollback across one cannot be ruled out"
     continue
