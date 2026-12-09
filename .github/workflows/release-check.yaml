@@ -5,6 +5,7 @@ name: Release check
 # and passes at once when the release file did not change.
 on:
   pull_request_target:
+  pull_request:
 
 permissions:
   contents: read
