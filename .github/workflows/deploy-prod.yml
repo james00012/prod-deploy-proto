@@ -16,8 +16,10 @@ on:
     schedule:
         - cron: "17 6 * * *"
 
+# The daily run has its own group, so it never replaces a waiting deploy.
+# It waits for any running deployment before it touches a tag.
 concurrency:
-    group: deploy-prod
+    group: ${{ github.event_name == 'schedule' && 'deploy-prod-daily' || 'deploy-prod' }}
     cancel-in-progress: false
 
 permissions:
@@ -30,10 +32,10 @@ env:
     AWS_REGION: us-east-1
     REPOSITORIES: proto-app proto-vault
     # Reads and tags images in the shared account's ECR.
-    ECR_ROLE_ARN: ${{ secrets.ECR_ROLE_ARN }}
+    ECR_ROLE_ARN: arn:aws:iam::087285199408:role/proto-gha-prod-release
     # Starts and watches release-deploy in legacy-prod.
-    DEPLOY_ROLE_ARN: ${{ secrets.DEPLOY_ROLE_ARN }}
-    RELEASE_DEPLOY_ARN: ${{ secrets.RELEASE_DEPLOY_ARN }}
+    DEPLOY_ROLE_ARN: arn:aws:iam::087285199408:role/proto-gha-prod-deploy
+    RELEASE_DEPLOY_ARN: arn:aws:states:us-east-1:087285199408:stateMachine:proto-release-deploy
     ECR_PROFILE: ecr
     DEPLOY_PROFILE: deploy
 
@@ -41,7 +43,9 @@ jobs:
     deploy:
         name: Deploy prod
         runs-on: ubuntu-24.04
-        # release-deploy times out after five hours; the job outlasts it.
+        # release-deploy times out after five hours. A run that first waited
+        # for another deployment can end before its own deployment does;
+        # the next run, or the daily run, then tags it.
         timeout-minutes: 330
         steps:
             # main's tip when the job starts, which may be newer than the push,
@@ -60,7 +64,7 @@ jobs:
               env:
                   GH_TOKEN: ${{ github.token }}
               run: |
-                  commit=$(sed -n 's/^commit: *//p' releases/prod.yaml)
+                  commit=$(yq -e '.commit' releases/prod.yaml)
                   if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
                     echo "::error::releases/prod.yaml names \`$commit\`, which is not a full commit SHA."
                     exit 1
@@ -79,17 +83,18 @@ jobs:
                   aws-profile: ${{ env.DEPLOY_PROFILE }}
                   role-duration-seconds: 21600
 
+            # Before anything reads latest-prod, so a deployment that a
+            # canceled run left behind has finished and been recorded.
+            - name: Wait for a deployment still running
+              run: .github/scripts/deploy-prod.sh wait
+
+            # After the wait, since the ECR role's credentials last an hour.
             - name: Configure AWS credentials for the shared ECR via OIDC
               uses: aws-actions/configure-aws-credentials@254c19bd240aabef8777f48595e9d2d7b972184b # v6.2.1
               with:
                   role-to-assume: ${{ env.ECR_ROLE_ARN }}
                   aws-region: ${{ env.AWS_REGION }}
                   aws-profile: ${{ env.ECR_PROFILE }}
-
-            # Before anything reads latest-prod, so a deployment that a
-            # canceled run left behind has finished and been recorded.
-            - name: Wait for a deployment still running
-              run: .github/scripts/deploy-prod.sh wait
 
             - name: Make latest-prod name the last successful deploy
               run: .github/scripts/deploy-prod.sh reconcile
@@ -104,7 +109,7 @@ jobs:
               env:
                   GH_TOKEN: ${{ github.token }}
                   AWS_PROFILE: ${{ env.ECR_PROFILE }}
-                  REGISTRY_ID: ${{ secrets.REGISTRY_ID }}
+                  REGISTRY_ID: "087285199408"
                   COMMIT: ${{ steps.release.outputs.commit }}
                   PR: ${{ steps.release.outputs.pr }}
               run: |
@@ -133,6 +138,7 @@ jobs:
 
             - name: Deploy
               if: github.event_name != 'schedule'
+              id: deploy
               env:
                   COMMIT: ${{ steps.release.outputs.commit }}
               run: .github/scripts/deploy-prod.sh deploy "$COMMIT"
@@ -162,7 +168,15 @@ jobs:
                   PR: ${{ steps.release.outputs.pr }}
                   RESULT: ${{ steps.check.outputs.result }}
                   DETAILS: ${{ steps.check.outputs.details }}
+                  DEPLOYED: ${{ steps.deploy.outputs.deployed }}
               run: |
+                  # A run that found prod already on this commit records it
+                  # only when no release records it yet, as after a canceled run.
+                  if [[ "$DEPLOYED" != true ]] &&
+                    [[ "$(gh release list --limit 1 --json name --jq '.[0].name // empty')" == "Prod: ${COMMIT:0:12}" ]]; then
+                    echo "The newest GitHub Release already records ${COMMIT:0:12}."
+                    exit 0
+                  fi
                   if [[ -n "$PR" ]]; then
                     author=$(gh pr view "$PR" --json author --jq .author.login)
                     merger=$(gh pr view "$PR" --json mergedBy --jq .mergedBy.login)
